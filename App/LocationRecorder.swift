@@ -419,3 +419,174 @@ final class LocationRecorder: NSObject, ObservableObject, CLLocationManagerDeleg
         )
     }
 }
+
+struct GeoBridgeDeviceSummary: Codable, Identifiable, Hashable {
+    let udid: String
+    let deviceName: String
+    let userLabel: String?
+    var id: String { udid }
+
+    enum CodingKeys: String, CodingKey {
+        case udid
+        case deviceName = "device_name"
+        case userLabel = "user_label"
+    }
+
+    var displayName: String {
+        if let userLabel, !userLabel.isEmpty { return userLabel }
+        return deviceName
+    }
+}
+
+@MainActor
+final class GeoBridgeReporter: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var serverURL: String {
+        didSet { UserDefaults.standard.set(serverURL, forKey: "gb_server_url") }
+    }
+    @Published var email: String {
+        didSet { UserDefaults.standard.set(email, forKey: "gb_email") }
+    }
+    @Published var selectedUdid: String {
+        didSet { UserDefaults.standard.set(selectedUdid, forKey: "gb_selected_udid") }
+    }
+    @Published private(set) var token: String
+    @Published private(set) var devices: [GeoBridgeDeviceSummary] = []
+    @Published private(set) var isSyncEnabled = false
+    @Published private(set) var isBusy = false
+    @Published private(set) var statusText = "Belum login"
+    @Published private(set) var lastReportedText: String?
+
+    private let manager = CLLocationManager()
+    private var lastSentAt: Date?
+
+    override init() {
+        self.serverURL = UserDefaults.standard.string(forKey: "gb_server_url") ?? "https://geobridge.enoughs.app"
+        self.email = UserDefaults.standard.string(forKey: "gb_email") ?? ""
+        self.selectedUdid = UserDefaults.standard.string(forKey: "gb_selected_udid") ?? ""
+        self.token = UserDefaults.standard.string(forKey: "gb_access_token") ?? ""
+        super.init()
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.distanceFilter = 5
+        manager.delegate = self
+        if !token.isEmpty {
+            statusText = "Terhubung"
+            Task { await refreshDevices() }
+        }
+    }
+
+    var isLoggedIn: Bool { !token.isEmpty }
+
+    func login(password: String) async {
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/v1/auth/login") else {
+            statusText = "URL server tidak valid"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body = ["email": email.trimmingCharacters(in: .whitespacesAndNewlines), "password": password]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accessToken = json["access_token"] as? String else {
+                statusText = "Login gagal — periksa email & password"
+                return
+            }
+            token = accessToken
+            UserDefaults.standard.set(accessToken, forKey: "gb_access_token")
+            statusText = "Login berhasil"
+            await refreshDevices()
+        } catch {
+            statusText = "Gagal terhubung: \(error.localizedDescription)"
+        }
+    }
+
+    func logout() {
+        setSyncEnabled(false)
+        token = ""
+        devices = []
+        UserDefaults.standard.removeObject(forKey: "gb_access_token")
+        statusText = "Logout"
+    }
+
+    func refreshDevices() async {
+        guard !token.isEmpty else { return }
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/v1/devices") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
+            let decoded = try JSONDecoder().decode([GeoBridgeDeviceSummary].self, from: data)
+            devices = decoded
+            if selectedUdid.isEmpty || !decoded.contains(where: { $0.udid == selectedUdid }) {
+                selectedUdid = decoded.first?.udid ?? ""
+            }
+        } catch {
+            statusText = "Gagal memuat perangkat"
+        }
+    }
+
+    func setSyncEnabled(_ enabled: Bool) {
+        isSyncEnabled = enabled
+        if enabled {
+            if manager.authorizationStatus == .notDetermined {
+                manager.requestWhenInUseAuthorization()
+            }
+            manager.startUpdatingLocation()
+            statusText = "Mengirim GPS fisik..."
+        } else {
+            manager.stopUpdatingLocation()
+            if isLoggedIn { statusText = "Terhubung (Sync nonaktif)" }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last else { return }
+        Task { @MainActor in
+            await pushPhysicalFix(latest)
+        }
+    }
+
+    private func pushPhysicalFix(_ location: CLLocation) async {
+        guard isSyncEnabled, isLoggedIn, !selectedUdid.isEmpty else { return }
+        if location.sourceInformation?.isSimulatedBySoftware == true {
+            statusText = "Simulasi aktif — pause kirim GPS fisik"
+            return
+        }
+        let now = Date()
+        if let lastSentAt, now.timeIntervalSince(lastSentAt) < 4.0 { return }
+        lastSentAt = now
+
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/v1/devices/\(selectedUdid)/physical-location") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let payload: [String: Any] = [
+            "latitude": location.coordinate.latitude,
+            "longitude": location.coordinate.longitude,
+            "horizontal_accuracy": location.horizontalAccuracy,
+            "is_simulated_by_software": location.sourceInformation?.isSimulatedBySoftware ?? false,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                lastReportedText = String(format: "%.5f, %.5f", location.coordinate.latitude, location.coordinate.longitude)
+                statusText = "GPS fisik terkirim"
+            }
+        } catch {
+            statusText = "Gagal kirim: \(error.localizedDescription)"
+        }
+    }
+}

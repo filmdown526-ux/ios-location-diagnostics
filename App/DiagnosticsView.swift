@@ -7,6 +7,8 @@ struct DiagnosticsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @StateObject private var recorder = LocationRecorder()
+    @StateObject private var reporter = GeoBridgeReporter()
+    @State private var gbPassword = ""
     @State private var mode = CaptureMode.cycles
     @State private var alias = ""
     @State private var bridgeArtifact = ""
@@ -25,6 +27,7 @@ struct DiagnosticsView: View {
         NavigationStack {
             Form {
                 permissionSection
+                geoBridgeSection
                 if recorder.isRecording {
                     progressSection
                     observationSection
@@ -56,6 +59,49 @@ struct DiagnosticsView: View {
                 if phase == .background { recorder.enteredBackground() }
                 if phase == .active { recorder.refreshCaptures() }
             }
+        }
+    }
+
+    private var geoBridgeSection: some View {
+        Section("GeoBridge Live Sync") {
+            TextField("URL Server", text: $reporter.serverURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            if !reporter.isLoggedIn {
+                TextField("Email akun", text: $reporter.email)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.emailAddress)
+                SecureField("Password", text: $gbPassword)
+                Button("Login ke GeoBridge") {
+                    let pw = gbPassword
+                    Task { await reporter.login(password: pw) }
+                }
+                .disabled(reporter.isBusy || reporter.email.isEmpty || gbPassword.isEmpty)
+            } else {
+                if !reporter.devices.isEmpty {
+                    Picker("Perangkat", selection: $reporter.selectedUdid) {
+                        ForEach(reporter.devices) { dev in
+                            Text(dev.displayName).tag(dev.udid)
+                        }
+                    }
+                }
+                Toggle("Kirim GPS Fisik ke GeoBridge", isOn: Binding(
+                    get: { reporter.isSyncEnabled },
+                    set: { reporter.setSyncEnabled($0) }
+                ))
+                .disabled(reporter.selectedUdid.isEmpty)
+                if let last = reporter.lastReportedText {
+                    LabeledContent("Koordinat terkirim", value: last)
+                }
+                Button("Logout", role: .destructive) {
+                    reporter.logout()
+                }
+            }
+            Text(reporter.statusText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 

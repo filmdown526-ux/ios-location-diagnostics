@@ -41,13 +41,34 @@ jobs:
 
       - name: Package simulator app
         run: |
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/DerivedData/Build/Products/Debug-iphonesimulator/LocationDiagnostics.app \
-            build/LocationDiagnostics-Simulator.zip
+          ditto -c -k --sequesterRsrc --keepParent build/DerivedData/Build/Products/Debug-iphonesimulator/LocationDiagnostics.app build/LocationDiagnostics-Simulator.zip
 
       - name: Upload simulator build
         uses: actions/upload-artifact@v4
         with:
           name: LocationDiagnostics-iOS-Simulator
           path: build/LocationDiagnostics-Simulator.zip
+          if-no-files-found: error
+
+      - name: Build unsigned iPhone app
+        run: >-
+          xcodebuild
+          -project LocationDiagnostics.xcodeproj
+          -scheme LocationDiagnostics
+          -destination 'generic/platform=iOS'
+          -derivedDataPath build/DeviceDerivedData
+          CODE_SIGNING_ALLOWED=NO
+          build
+
+      - name: Package unsigned iPhone IPA
+        run: |
+          mkdir -p build/DevicePackage/Payload
+          cp -R build/DeviceDerivedData/Build/Products/Debug-iphoneos/LocationDiagnostics.app build/DevicePackage/Payload/
+          ditto -c -k --sequesterRsrc --keepParent build/DevicePackage/Payload build/LocationDiagnostics-iPhone-Unsigned.ipa
+
+      - name: Upload unsigned iPhone IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocationDiagnostics-iPhone-Unsigned
+          path: build/LocationDiagnostics-iPhone-Unsigned.ipa
           if-no-files-found: error
